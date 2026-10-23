@@ -49,7 +49,7 @@ type muoConfig struct {
 
 type Investigation struct{}
 
-func (c *Investigation) Run(rb investigation.ResourceBuilder) (investigation.InvestigationResult, error) {
+func (c *Investigation) Run(ctx context.Context, rb investigation.ResourceBuilder) (investigation.InvestigationResult, error) {
 	r, err := rb.WithCluster().Build()
 	if err != nil {
 		return investigation.InvestigationResult{}, err
@@ -71,10 +71,6 @@ func (c *Investigation) Run(rb investigation.ResourceBuilder) (investigation.Inv
 	if ban := micro.CheckBan(owner, notes); ban.Done {
 		return result(ban.Actions...), nil
 	}
-
-	// Investigation.Run does not receive a context yet, so this is the root
-	// context for the MUO checks.
-	ctx := context.Background()
 
 	r, err = rb.WithK8sClient().Build()
 	if err != nil {
@@ -136,7 +132,8 @@ func checkMUOConfig(ctx context.Context, k8sClient k8sclient.Client, expectedOCM
 		Name:      muoConfigMapName,
 	}, cm)
 	if err != nil {
-		notes.AppendWarning("Failed to read MUO configmap: %v", err)
+		logging.Warnf("Failed to read MUO configmap: %v", err)
+		notes.AppendWarning("Failed to read MUO configmap")
 		return false, err
 	}
 
@@ -148,7 +145,8 @@ func checkMUOConfig(ctx context.Context, k8sClient k8sclient.Client, expectedOCM
 
 	var cfg muoConfig
 	if err := yaml.Unmarshal([]byte(rawConfig), &cfg); err != nil {
-		notes.AppendWarning("Failed to parse MUO config: %v", err)
+		logging.Warnf("Failed to parse MUO config: %v", err)
+		notes.AppendWarning("Failed to parse MUO config")
 		return false, err
 	}
 
@@ -200,7 +198,8 @@ func checkMUOLogs(ctx context.Context, k8sClient k8sclient.Client, clusterID str
 		client.InNamespace(muoNamespace),
 		client.MatchingLabels{"name": muoDeploymentName},
 	); err != nil {
-		notes.AppendWarning("Failed to list MUO pods: %v", err)
+		logging.Warnf("Failed to list MUO pods: %v", err)
+		notes.AppendWarning("Failed to list MUO pods")
 		return false, nil, err
 	}
 
@@ -223,14 +222,17 @@ func checkMUOLogs(ctx context.Context, k8sClient k8sclient.Client, clusterID str
 	}
 
 	tailLines := int64(200)
+	limitBytes := int64(1 << 20) // 1 MiB
 	logOptions := &corev1.PodLogOptions{
-		TailLines: &tailLines,
+		TailLines:  &tailLines,
+		LimitBytes: &limitBytes,
 	}
 
 	req := clientset.CoreV1().Pods(muoNamespace).GetLogs(pod.Name, logOptions)
 	logStream, err := req.Stream(ctx)
 	if err != nil {
-		notes.AppendWarning("Failed to read MUO pod logs: %v", err)
+		logging.Warnf("Failed to read MUO pod logs: %v", err)
+		notes.AppendWarning("Failed to read MUO pod logs")
 		return false, nil, err
 	}
 	defer func() {

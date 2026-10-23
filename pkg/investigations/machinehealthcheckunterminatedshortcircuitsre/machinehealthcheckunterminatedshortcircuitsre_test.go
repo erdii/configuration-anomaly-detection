@@ -15,7 +15,7 @@ import (
 	nodeutil "github.com/openshift/configuration-anomaly-detection/pkg/investigations/utils/node"
 	"github.com/openshift/configuration-anomaly-detection/pkg/logging"
 	"github.com/openshift/configuration-anomaly-detection/pkg/notewriter"
-	"github.com/openshift/configuration-anomaly-detection/pkg/types"
+	"github.com/openshift/configuration-anomaly-detection/pkg/testutil"
 
 	servicelogsv1 "github.com/openshift-online/ocm-sdk-go/servicelogs/v1"
 	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
@@ -98,7 +98,7 @@ func TestInvestigation_getMachinesFromFailingMHC(t *testing.T) {
 			}
 
 			// Execute test
-			got, err := i.getMachinesFromFailingMHC(context.TODO())
+			got, err := i.getMachinesFromFailingMHC(t.Context())
 			if err != nil {
 				// Never expect error on this test
 				t.Errorf("Investigation.getTargetMachines() error = %v, expected no error", err)
@@ -339,7 +339,7 @@ func TestInvestigation_investigateDeletingMachine(t *testing.T) {
 			}
 
 			// Execute test
-			err = i.investigateDeletingMachine(context.TODO(), *machine)
+			err = i.investigateDeletingMachine(t.Context(), *machine)
 
 			// Verify results
 			if (err != nil) != tt.want.err {
@@ -666,18 +666,18 @@ func TestInvestigation_Run_SCPDisposition(t *testing.T) {
 			}
 
 			i := &Investigation{}
-			result, err := i.Run(rb)
+			result, err := i.Run(context.Background(), rb)
 			if err != nil {
 				t.Fatalf("unexpected error from Run(): %v", err)
 			}
 
 			// An SCP deny must always queue the customer-facing service log.
-			if !hasActionType(result.Actions, executor.ActionTypeServiceLog) {
+			if !testutil.HasActionType(result.Actions, string(executor.ActionTypeServiceLog)) {
 				t.Errorf("expected a ServiceLog action for an SCP deny")
 			}
 
-			gotSilence := hasActionType(result.Actions, executor.ActionTypeSilenceIncident)
-			gotEscalate := hasActionType(result.Actions, executor.ActionTypeEscalateIncident)
+			gotSilence := testutil.HasActionType(result.Actions, string(executor.ActionTypeSilenceIncident))
+			gotEscalate := testutil.HasActionType(result.Actions, string(executor.ActionTypeEscalateIncident))
 
 			if tt.wantSilence && (!gotSilence || gotEscalate) {
 				t.Errorf("expected Silence and no Escalate; got silence=%t escalate=%t", gotSilence, gotEscalate)
@@ -755,12 +755,6 @@ func (client clientImpl) Clean() error {
 func newTestCluster(id string) *cmv1.Cluster {
 	cluster, _ := cmv1.NewCluster().ID(id).Build()
 	return cluster
-}
-
-func hasActionType(actions []types.Action, want executor.ActionType) bool {
-	return slices.ContainsFunc(actions, func(a types.Action) bool {
-		return a.Type() == string(want)
-	})
 }
 
 func newTestInvestigation(testObjects ...client.Object) (Investigation, error) {
