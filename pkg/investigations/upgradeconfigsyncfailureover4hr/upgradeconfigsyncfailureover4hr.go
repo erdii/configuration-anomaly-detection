@@ -21,6 +21,7 @@ import (
 	"github.com/openshift/configuration-anomaly-detection/pkg/logging"
 	"github.com/openshift/configuration-anomaly-detection/pkg/micro"
 	"github.com/openshift/configuration-anomaly-detection/pkg/notewriter"
+	"github.com/openshift/configuration-anomaly-detection/pkg/types"
 )
 
 const (
@@ -97,7 +98,8 @@ func (c *Investigation) Run(rb investigation.ResourceBuilder) (investigation.Inv
 		muoFinding = true
 	}
 
-	if found, err := checkMUOLogs(ctx, r.K8sClient, notes); err != nil {
+	found, muoActions, err := checkMUOLogs(ctx, r.K8sClient, r.Cluster.ID(), notes)
+	if err != nil {
 		logging.Warnf("Failed to read MUO logs: %v", err)
 	} else if found {
 		muoFinding = true
@@ -110,16 +112,16 @@ func (c *Investigation) Run(rb investigation.ResourceBuilder) (investigation.Inv
 			// escalate here to keep the MUO findings in the incident notes.
 			logging.Errorf("Pull secret validation failed: %v", err)
 			notes.AppendWarning("Pull secret validation failed; review CAD logs for details")
-			return result(executor.Escalate("MUO diagnostics found an issue - review notes for details")), nil
+			return result(append(muoActions, executor.Escalate("MUO diagnostics found an issue - review notes for details"))...), nil
 		}
 		return investigation.InvestigationResult{}, investigation.WrapInfrastructure(err, "Pull secret validation failure")
 	}
 
 	if muoFinding {
-		return result(executor.Escalate("MUO diagnostics found an issue - review notes for details")), nil
+		return result(append(muoActions, executor.Escalate("MUO diagnostics found an issue - review notes for details"))...), nil
 	}
 
-	return result(psResult.Actions...), nil
+	return result(append(muoActions, psResult.Actions...)...), nil
 }
 
 func (c *Investigation) Name() string {
@@ -191,7 +193,10 @@ func selectRunningPod(pods []corev1.Pod) *corev1.Pod {
 	return nil
 }
 
-func checkMUOLogs(ctx context.Context, k8sClient k8sclient.Client, notes *notewriter.NoteWriter) (bool, error) {
+// checkMUOLogs scans the running MUO pod's logs for known failure patterns.
+// It reports whether a pattern was found and returns any OHSS case actions
+// for patterns that need an OHSS escalation.
+func checkMUOLogs(ctx context.Context, k8sClient k8sclient.Client, clusterID string, notes *notewriter.NoteWriter) (bool, []types.Action, error) {
 	ctx, cancel := context.WithTimeout(ctx, muoCheckTimeout)
 	defer cancel()
 
@@ -201,25 +206,25 @@ func checkMUOLogs(ctx context.Context, k8sClient k8sclient.Client, notes *notewr
 		client.MatchingLabels{"name": muoDeploymentName},
 	); err != nil {
 		notes.AppendWarning("Failed to list MUO pods: %v", err)
-		return false, err
+		return false, nil, err
 	}
 
 	pod := selectRunningPod(podList.Items)
 	if pod == nil {
 		notes.AppendWarning("No running MUO pods found in %s", muoNamespace)
-		return false, fmt.Errorf("no running MUO pods found")
+		return false, nil, fmt.Errorf("no running MUO pods found")
 	}
 
 	restConfig, err := k8sclient.GetRestConfig(k8sClient)
 	if err != nil {
 		notes.AppendWarning("Failed to get REST config for MUO log analysis")
-		return false, fmt.Errorf("failed to get REST config: %w", err)
+		return false, nil, fmt.Errorf("failed to get REST config: %w", err)
 	}
 
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		notes.AppendWarning("Failed to create kubernetes clientset for MUO log analysis")
-		return false, fmt.Errorf("failed to create kubernetes clientset: %w", err)
+		return false, nil, fmt.Errorf("failed to create kubernetes clientset: %w", err)
 	}
 
 	tailLines := int64(200)
@@ -231,7 +236,7 @@ func checkMUOLogs(ctx context.Context, k8sClient k8sclient.Client, notes *notewr
 	logStream, err := req.Stream(ctx)
 	if err != nil {
 		notes.AppendWarning("Failed to read MUO pod logs: %v", err)
-		return false, err
+		return false, nil, err
 	}
 	defer func() {
 		if cerr := logStream.Close(); cerr != nil {
@@ -246,27 +251,48 @@ func checkMUOLogs(ctx context.Context, k8sClient k8sclient.Client, notes *notewr
 		} else {
 			notes.AppendWarning("Failed to read MUO log stream")
 		}
-		return false, fmt.Errorf("failed to read log stream: %w", err)
+		return false, nil, fmt.Errorf("failed to read log stream: %w", err)
 	}
 
-	logs := buf.String()
-	return parseMUOLogs(logs, notes), nil
+	found, actions := parseMUOLogs(buf.String(), clusterID, notes)
+	return found, actions, nil
 }
 
-func parseMUOLogs(logs string, notes *notewriter.NoteWriter) bool {
+// parseMUOLogs reports whether any known failure pattern appears in logs and
+// returns OHSS case actions for the patterns that require one.
+func parseMUOLogs(logs, clusterID string, notes *notewriter.NoteWriter) (bool, []types.Action) {
 	knownPatterns := []struct {
 		pattern string
 		message string
+		ohss    bool
 	}{
-		{"Leader pod has been deleted, waiting for garbage collection", "MUO deadlock detected (leader election): scale down/up MUO deployment to recover"},
-		{"net/http: TLS handshake timeout", "TLS handshake timeout detected (possible ML-KEM incompatibility): check SOP for OHSS escalation"},
+		{"Leader pod has been deleted, waiting for garbage collection", "MUO deadlock detected (leader election): scale down/up MUO deployment to recover", false},
+		{"net/http: TLS handshake timeout", "TLS handshake timeout detected (possible ML-KEM incompatibility)", true},
 	}
 
+	var actions []types.Action
 	found := false
 	for _, p := range knownPatterns {
-		if strings.Contains(logs, p.pattern) {
-			notes.AppendWarning("MUO logs: %s", p.message)
-			found = true
+		if !strings.Contains(logs, p.pattern) {
+			continue
+		}
+		notes.AppendWarning("MUO logs: %s", p.message)
+		found = true
+
+		if p.ohss {
+			actions = append(actions, executor.NewOHSSCaseAction(
+				fmt.Sprintf("UpgradeConfigSyncFailure: %s on cluster %s", p.message, clusterID),
+			).
+				WithDescription(fmt.Sprintf(
+					"CAD detected '%s' in managed-upgrade-operator logs on cluster %s.\n\n"+
+						"Please refer to the UpgradeConfigSyncFailure SOP for remediation steps.",
+					p.pattern, clusterID,
+				)).
+				ForCluster(clusterID).
+				WithPriority("Major").
+				WithReason(p.message).
+				Build(),
+			)
 		}
 	}
 
@@ -282,5 +308,5 @@ func parseMUOLogs(logs string, notes *notewriter.NoteWriter) bool {
 		notes.AppendSuccess("No known error patterns found in MUO logs")
 	}
 
-	return found
+	return found, actions
 }

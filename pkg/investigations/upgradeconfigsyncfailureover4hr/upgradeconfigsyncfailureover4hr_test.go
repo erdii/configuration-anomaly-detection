@@ -74,7 +74,7 @@ var _ = Describe("parseMUOLogs", func() {
 		logs := `2026-10-19T10:00:00Z INFO starting operator
 2026-10-19T10:01:00Z ERROR Leader pod has been deleted, waiting for garbage collection
 2026-10-19T10:02:00Z INFO retrying`
-		found := parseMUOLogs(logs, notes)
+		found, _ := parseMUOLogs(logs, "test-cluster-id", notes)
 		Expect(found).To(BeTrue(), "a leader election deadlock should be reported as a finding")
 		Expect(notes.String()).To(ContainSubstring("MUO deadlock detected"), "notes should describe the deadlock")
 	})
@@ -83,21 +83,21 @@ var _ = Describe("parseMUOLogs", func() {
 		logs := `2026-10-19T10:00:00Z INFO starting sync
 2026-10-19T10:01:00Z ERROR net/http: TLS handshake timeout
 2026-10-19T10:02:00Z INFO retrying`
-		found := parseMUOLogs(logs, notes)
+		found, _ := parseMUOLogs(logs, "test-cluster-id", notes)
 		Expect(found).To(BeTrue(), "a TLS handshake timeout should be reported as a finding")
 		Expect(notes.String()).To(ContainSubstring("TLS handshake timeout"), "notes should describe the TLS handshake timeout")
 	})
 
 	It("should detect and note ocm-config-getter errors at ERROR level", func() {
 		logs := `2026-10-19T10:00:00Z ERROR ocm-config-getter failed to retrieve config from OCM`
-		found := parseMUOLogs(logs, notes)
+		found, _ := parseMUOLogs(logs, "test-cluster-id", notes)
 		Expect(found).To(BeTrue(), "ocm-config-getter errors should be reported as a finding")
 		Expect(notes.String()).To(ContainSubstring("ocm-config-getter"), "notes should mention ocm-config-getter")
 	})
 
 	It("should ignore ocm-config-getter at INFO level and report no known patterns", func() {
 		logs := `2026-10-19T10:00:00Z INFO ocm-config-getter: configuration loaded`
-		found := parseMUOLogs(logs, notes)
+		found, _ := parseMUOLogs(logs, "test-cluster-id", notes)
 		Expect(found).To(BeFalse(), "INFO-level ocm-config-getter lines should not be a finding")
 		Expect(notes.String()).To(ContainSubstring("No known error patterns"), "notes should report that no known patterns matched")
 	})
@@ -105,7 +105,7 @@ var _ = Describe("parseMUOLogs", func() {
 	It("should detect and note multiple patterns", func() {
 		logs := `Leader pod has been deleted, waiting for garbage collection
 net/http: TLS handshake timeout`
-		found := parseMUOLogs(logs, notes)
+		found, _ := parseMUOLogs(logs, "test-cluster-id", notes)
 		Expect(found).To(BeTrue(), "matching patterns should be reported as a finding")
 		output := notes.String()
 		Expect(output).To(ContainSubstring("deadlock"), "notes should describe the deadlock")
@@ -115,15 +115,34 @@ net/http: TLS handshake timeout`
 	It("should report no finding and note success when no patterns match", func() {
 		logs := `2026-10-19T10:00:00Z INFO everything is fine
 2026-10-19T10:01:00Z INFO sync complete`
-		found := parseMUOLogs(logs, notes)
+		found, _ := parseMUOLogs(logs, "test-cluster-id", notes)
 		Expect(found).To(BeFalse(), "healthy logs should not be a finding")
 		Expect(notes.String()).To(ContainSubstring("No known error patterns"), "notes should report that no known patterns matched")
 	})
 
 	It("should report no finding and note success for empty logs", func() {
-		found := parseMUOLogs("", notes)
+		found, _ := parseMUOLogs("", "test-cluster-id", notes)
 		Expect(found).To(BeFalse(), "empty logs should not be a finding")
 		Expect(notes.String()).To(ContainSubstring("No known error patterns"), "notes should report that no known patterns matched")
+	})
+
+	It("should return a Major OHSS case action for a TLS handshake timeout", func() {
+		logs := `2026-10-19T10:01:00Z ERROR net/http: TLS handshake timeout`
+		found, actions := parseMUOLogs(logs, "test-cluster-id", notes)
+		Expect(found).To(BeTrue(), "a TLS handshake timeout should be reported as a finding")
+		Expect(actions).To(HaveLen(1), "a TLS handshake timeout should produce exactly one action")
+		ohss, ok := actions[0].(*executor.OHSSCaseAction)
+		Expect(ok).To(BeTrue(), "the action should be an OHSS case action")
+		Expect(ohss.ClusterID).To(Equal("test-cluster-id"), "the OHSS case should target the investigated cluster")
+		Expect(ohss.Summary).To(ContainSubstring("TLS handshake timeout"), "the OHSS case summary should name the failure")
+		Expect(ohss.Priority).To(Equal("Major"), "the OHSS case should have Major priority")
+	})
+
+	It("should return no actions for findings that do not need an OHSS case", func() {
+		logs := `2026-10-19T10:00:00Z ERROR ocm-config-getter failed`
+		found, actions := parseMUOLogs(logs, "test-cluster-id", notes)
+		Expect(found).To(BeTrue(), "ocm-config-getter errors should be reported as a finding")
+		Expect(actions).To(BeEmpty(), "ocm-config-getter errors should not open an OHSS case")
 	})
 })
 
