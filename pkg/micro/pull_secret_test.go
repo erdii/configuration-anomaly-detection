@@ -18,16 +18,20 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-// testOCMConnection starts a fake OCM server returning an empty registry
-// credential list and returns a connection to it. Both are cleaned up
-// automatically when the spec ends.
-func testOCMConnection() *sdk.Connection {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// emptyRegistryCredentialsHandler serves an empty registry credential list.
+func emptyRegistryCredentialsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := io.WriteString(w, `{"kind":"RegistryCredentialList","items":[],"page":1,"size":0,"total":0}`); err != nil {
 			GinkgoWriter.Printf("failed to write fake OCM response: %v\n", err)
 		}
-	}))
+	})
+}
+
+// testOCMConnection starts a fake OCM server backed by handler and returns a
+// connection to it. Both are cleaned up automatically when the spec ends.
+func testOCMConnection(handler http.Handler) *sdk.Connection {
+	server := httptest.NewServer(handler)
 	DeferCleanup(server.Close)
 
 	conn, err := sdk.NewConnectionBuilder().
@@ -63,7 +67,7 @@ var _ = Describe("PullSecret", func() {
 		It("should return Done, escalate, and note the email match", func() {
 			secret := testutil.NewPullSecret("test@example.com")
 			k8sClient := fake.NewClientBuilder().WithScheme(testutil.NewCoreScheme()).WithObjects(secret).Build()
-			conn := testOCMConnection()
+			conn := testOCMConnection(emptyRegistryCredentialsHandler())
 
 			result, err := micro.PullSecret(k8sClient, conn, "user-1", "test@example.com", notes)
 			Expect(err).NotTo(HaveOccurred(), "PullSecret should not return an error for a valid pull secret")
@@ -80,7 +84,7 @@ var _ = Describe("PullSecret", func() {
 		It("should return Done, escalate, and note the email mismatch", func() {
 			secret := testutil.NewPullSecret("wrong@example.com")
 			k8sClient := fake.NewClientBuilder().WithScheme(testutil.NewCoreScheme()).WithObjects(secret).Build()
-			conn := testOCMConnection()
+			conn := testOCMConnection(emptyRegistryCredentialsHandler())
 
 			result, err := micro.PullSecret(k8sClient, conn, "user-1", "test@example.com", notes)
 			Expect(err).NotTo(HaveOccurred(), "PullSecret should not return an error for a mismatched email")
@@ -106,7 +110,7 @@ var _ = Describe("PullSecret", func() {
 				},
 			}
 			k8sClient := fake.NewClientBuilder().WithScheme(testutil.NewCoreScheme()).WithObjects(secret).Build()
-			conn := testOCMConnection()
+			conn := testOCMConnection(emptyRegistryCredentialsHandler())
 
 			result, err := micro.PullSecret(k8sClient, conn, "user-1", "test@example.com", notes)
 			Expect(err).NotTo(HaveOccurred(), "PullSecret should not return an error for an empty pull secret")
@@ -115,6 +119,23 @@ var _ = Describe("PullSecret", func() {
 				To(BeTrue(), "an empty pull secret should escalate")
 			Expect(testutil.EscalationReasons(result.Actions)).
 				To(ConsistOf(ContainSubstring("Pull secret issue detected")), "the escalation should report a pull secret issue")
+		})
+	})
+	When("pull secret email matches but OCM registry credentials request fails", func() {
+		It("should return Done and escalate without silencing", func() {
+			secret := testutil.NewPullSecret("test@example.com")
+			k8sClient := fake.NewClientBuilder().WithScheme(testutil.NewCoreScheme()).WithObjects(secret).Build()
+			conn := testOCMConnection(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+
+			result, err := micro.PullSecret(k8sClient, conn, "user-1", "test@example.com", notes)
+			Expect(err).NotTo(HaveOccurred(), "PullSecret should report OCM failures through actions, not an error")
+			Expect(result.Done).To(BeTrue(), "an OCM registry credentials failure should be a terminal finding")
+			Expect(testutil.HasActionType(result.Actions, string(executor.ActionTypeEscalateIncident))).
+				To(BeTrue(), "an OCM registry credentials failure should escalate")
+			Expect(testutil.HasActionType(result.Actions, string(executor.ActionTypeSilenceIncident))).
+				To(BeFalse(), "an OCM registry credentials failure should not silence the incident")
 		})
 	})
 })
