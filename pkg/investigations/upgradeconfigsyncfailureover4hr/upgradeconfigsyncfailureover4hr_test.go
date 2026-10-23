@@ -16,7 +16,6 @@ import (
 	"github.com/openshift/configuration-anomaly-detection/pkg/investigations/investigation"
 	"github.com/openshift/configuration-anomaly-detection/pkg/logging"
 	"github.com/openshift/configuration-anomaly-detection/pkg/notewriter"
-	"github.com/openshift/configuration-anomaly-detection/pkg/ocm"
 	ocmmock "github.com/openshift/configuration-anomaly-detection/pkg/ocm/mock"
 	"github.com/openshift/configuration-anomaly-detection/pkg/testutil"
 	"github.com/openshift/configuration-anomaly-detection/pkg/types"
@@ -267,9 +266,13 @@ var _ = Describe("Run", func() {
 
 	When("user is banned due to export control", func() {
 		It("should escalate without silencing", func() {
+			account, err := amv1.NewAccount().ID("user-1").
+				Banned(true).BanCode("export_control_compliance").
+				BanDescription("Export control").Build()
+			Expect(err).NotTo(HaveOccurred(), "building the banned test account should succeed")
 			r.Resources.OcmClient.(*ocmmock.MockClient).EXPECT().
-				CheckIfUserBanned(gomock.Any()).
-				Return(ocm.UserBannedError{Code: "export_control_compliance"})
+				GetCreatorFromCluster(gomock.Any()).
+				Return(account, nil)
 
 			result, err := inv.Run(r)
 			Expect(err).NotTo(HaveOccurred(), "Run should report a ban through actions, not an error")
@@ -280,9 +283,13 @@ var _ = Describe("Run", func() {
 
 	When("user is banned for other reasons", func() {
 		It("should send a service log and escalate without silencing", func() {
+			account, err := amv1.NewAccount().ID("user-1").
+				Banned(true).BanCode("terms_and_conditions").
+				BanDescription("Terms violation").Build()
+			Expect(err).NotTo(HaveOccurred(), "building the banned test account should succeed")
 			r.Resources.OcmClient.(*ocmmock.MockClient).EXPECT().
-				CheckIfUserBanned(gomock.Any()).
-				Return(ocm.UserBannedError{Code: "terms_and_conditions"})
+				GetCreatorFromCluster(gomock.Any()).
+				Return(account, nil)
 
 			result, err := inv.Run(r)
 			Expect(err).NotTo(HaveOccurred(), "Run should report a ban through actions, not an error")
@@ -292,16 +299,16 @@ var _ = Describe("Run", func() {
 		})
 	})
 
-	When("ban check fails with unexpected error", func() {
+	When("GetCreatorFromCluster fails", func() {
 		It("should escalate without silencing", func() {
 			r.Resources.OcmClient.(*ocmmock.MockClient).EXPECT().
-				CheckIfUserBanned(gomock.Any()).
-				Return(fmt.Errorf("connection timeout"))
+				GetCreatorFromCluster(gomock.Any()).
+				Return(nil, fmt.Errorf("connection timeout"))
 
 			result, err := inv.Run(r)
-			Expect(err).NotTo(HaveOccurred(), "Run should report a failed ban check through actions, not an error")
-			Expect(hasEscalateAction(result.Actions)).To(BeTrue(), "a failed ban check should escalate")
-			Expect(hasSilenceAction(result.Actions)).To(BeFalse(), "a failed ban check should not silence the incident")
+			Expect(err).NotTo(HaveOccurred(), "Run should report a failed owner lookup through actions, not an error")
+			Expect(hasEscalateAction(result.Actions)).To(BeTrue(), "a failed owner lookup should escalate")
+			Expect(hasSilenceAction(result.Actions)).To(BeFalse(), "a failed owner lookup should not silence the incident")
 		})
 	})
 
@@ -338,8 +345,6 @@ var _ = Describe("Run", func() {
 
 			account, err := amv1.NewAccount().ID("user-1").Email("test@example.com").Build()
 			Expect(err).NotTo(HaveOccurred(), "building the test account should succeed")
-			r.Resources.OcmClient.(*ocmmock.MockClient).EXPECT().
-				CheckIfUserBanned(gomock.Any()).Return(nil)
 			r.Resources.OcmClient.(*ocmmock.MockClient).EXPECT().
 				GetCreatorFromCluster(gomock.Any()).Return(account, nil)
 			r.Resources.OcmClient.(*ocmmock.MockClient).EXPECT().

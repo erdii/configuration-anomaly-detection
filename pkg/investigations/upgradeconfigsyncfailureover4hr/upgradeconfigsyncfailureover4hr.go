@@ -61,21 +61,16 @@ func (c *Investigation) Run(rb investigation.ResourceBuilder) (investigation.Inv
 		}
 	}
 
-	banResult, err := micro.BannedUser(r.OcmClient, r.Cluster, notes)
-	if err != nil {
-		logging.Errorf("Failed to check if user is banned: %v", err)
-		return result(executor.Escalate("Failed to check if user is banned")), nil
-	}
-	if banResult.Done {
-		return result(banResult.Actions...), nil
-	}
-
 	ownerResult, err := micro.ClusterOwner(r.OcmClient, r.Cluster, notes)
 	if err != nil {
 		logging.Errorf("Failed to get cluster owner from OCM: %v", err)
 		return result(executor.Escalate("Failed to get cluster owner from OCM")), nil
 	}
 	owner := ownerResult.Value
+
+	if ban := micro.CheckBan(owner, notes); ban.Done {
+		return result(ban.Actions...), nil
+	}
 
 	// Investigation.Run does not receive a context yet, so this is the root
 	// context for the MUO checks.
